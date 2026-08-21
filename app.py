@@ -1,19 +1,20 @@
-import streamlit as st
+#!/usr/bin/env python3
 import yfinance as yf
 import pandas as pd
 import numpy as np
-import requests
 from datetime import datetime
 import warnings
 
+# Suppress pandas future warnings
 warnings.simplefilter(action='ignore', category=FutureWarning)
 
-# Page Setup (Optimized for Mobile)
-st.set_page_config(page_title="FX Scanner", page_icon="📈", layout="centered")
-
-# ==================== CONFIGURATION ====================
-TELEGRAM_BOT_TOKEN = st.secrets.get("telegram_bot_token", "")
-TELEGRAM_CHAT_ID = st.secrets.get("telegram_chat_id", "")
+# Terminal Color Codes
+class Colors:
+    GREEN = '\033[92m'
+    RED = '\033[91m'
+    YELLOW = '\033[93m'
+    CYAN = '\033[96m'
+    RESET = '\033[0m'
 
 PAIRS = {
     'EURUSD=X': 'EUR/USD',
@@ -24,45 +25,30 @@ PAIRS = {
     'CHF=X': 'USD/CHF',
     'NZDUSD=X': 'NZD/USD'
 }
-# ========================================================
-
-def send_telegram_alert(message):
-    if not TELEGRAM_BOT_TOKEN or not TELEGRAM_CHAT_ID:
-        st.warning("Telegram credentials not configured. Check .streamlit/secrets.toml")
-        return
-    url = f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage"
-    payload = {"chat_id": TELEGRAM_CHAT_ID, "text": message, "parse_mode": "Markdown"}
-    try:
-        response = requests.post(url, json=payload, timeout=5)
-        if response.status_code != 200:
-            st.error(f"Telegram error: {response.status_code} - {response.text}")
-    except Exception as e:
-        st.error(f"Telegram error: {e}")
+TIMEFRAME = '1d'
 
 def calculate_indicators(df):
     """Calculate technical indicators: SMA, RSI, MACD, ATR"""
     df = df.copy()
     
-    # Simple Moving Averages
+    # SMAs
     df['SMA_20'] = df['Close'].rolling(window=20).mean()
     df['SMA_50'] = df['Close'].rolling(window=50).mean()
     
-    # RSI (Relative Strength Index)
+    # RSI (14)
     delta = df['Close'].diff()
     gain = (delta.where(delta > 0, 0)).rolling(window=14).mean()
     loss = (-delta.where(delta < 0, 0)).rolling(window=14).mean()
-    
-    # Avoid division by zero
-    rs = np.where(loss != 0, gain / loss, 0)
+    rs = gain / loss
     df['RSI'] = 100 - (100 / (1 + rs))
     
-    # MACD (Moving Average Convergence Divergence)
+    # MACD (12, 26, 9)
     exp1 = df['Close'].ewm(span=12, adjust=False).mean()
     exp2 = df['Close'].ewm(span=26, adjust=False).mean()
     df['MACD'] = exp1 - exp2
     df['Signal'] = df['MACD'].ewm(span=9, adjust=False).mean()
     
-    # ATR (Average True Range)
+    # ATR (14)
     high_low = df['High'] - df['Low']
     high_close = (df['High'] - df['Close'].shift()).abs()
     low_close = (df['Low'] - df['Close'].shift()).abs()
@@ -71,145 +57,104 @@ def calculate_indicators(df):
     
     return df.dropna()
 
-def evaluate_signals(ticker, pair_name):
+def analyze_pair(ticker, pair_name):
     """Analyze a forex pair and generate BUY/SELL/NEUTRAL signal"""
     try:
         stock = yf.Ticker(ticker)
-        df = stock.history(period='60d', interval='1d')
-        if df.empty:
-            return None
-
+        df = stock.history(period='60d', interval=TIMEFRAME)
+        
+        if df.empty: 
+            print(f"{Colors.RED}Failed to fetch data for {pair_name}{Colors.RESET}")
+            return
+        
         df = calculate_indicators(df)
         current = df.iloc[-1]
         
-        price = float(current['Close'])
-        sma20 = float(current['SMA_20'])
-        sma50 = float(current['SMA_50'])
-        macd = float(current['MACD'])
-        signal = float(current['Signal'])
-        rsi = float(current['RSI'])
-        atr = float(current['ATR'])
+        price = current['Close']
+        sma20, sma50 = current['SMA_20'], current['SMA_50']
+        macd, signal = current['MACD'], current['Signal']
+        rsi, atr = current['RSI'], current['ATR']
+        
         dp = 3 if 'JPY' in pair_name else 5
-
+        
         score = 0
         reasons = []
-
-        # Trend Analysis
+        
+        # 1. Trend Logic
         if price > sma50 and sma20 > sma50:
             score += 2
-            reasons.append("✅ Uptrend: Price & 20-SMA > 50-SMA")
+            reasons.append("✅ Uptrend: price and 20-SMA above 50-SMA")
         elif price < sma50 and sma20 < sma50:
             score -= 2
-            reasons.append("❌ Downtrend: Price & 20-SMA < 50-SMA")
-
-        # MACD Momentum
+            reasons.append("❌ Downtrend: price and 20-SMA below 50-SMA")
+            
+        # 2. MACD Logic
         if macd > signal:
             score += 1
-            reasons.append("✅ MACD above Signal line")
+            reasons.append("✅ MACD above its signal line")
         else:
             score -= 1
-            reasons.append("❌ MACD below Signal line")
-
-        # RSI Confirmation
+            reasons.append("❌ MACD below its signal line")
+            
+        # 3. RSI Logic
         buy_blocked, sell_blocked = False, False
         if rsi >= 70:
-            reasons.append("⚠️ RSI overbought (BUY blocked)")
+            reasons.append(f"⚠️  RSI {rsi:.1f} at extreme (overbought)")
+            reasons.append(f"⚠️  BUY blocked: RSI overbought")
             buy_blocked = True
         elif rsi <= 30:
-            reasons.append("⚠️ RSI oversold (SELL blocked)")
+            reasons.append(f"⚠️  RSI {rsi:.1f} at extreme (oversold)")
+            reasons.append(f"⚠️  SELL blocked: RSI oversold")
             sell_blocked = True
-        elif rsi > 50 and score > 0:
+        elif rsi > 50 and score > 0: 
             score += 1
-            reasons.append("✅ RSI confirms bullish momentum")
-        elif rsi < 50 and score < 0:
+            reasons.append(f"✅ RSI {rsi:.1f} confirms bullish momentum")
+        elif rsi < 50 and score < 0: 
             score -= 1
-            reasons.append("✅ RSI confirms bearish momentum")
+            reasons.append(f"✅ RSI {rsi:.1f} confirms bearish momentum")
 
-        # Final Signal
-        final_signal = "NEUTRAL"
+        # Generate Final Signal
+        raw_signal = "NEUTRAL"
+        terminal_signal = f"{Colors.YELLOW}NEUTRAL{Colors.RESET}"
+        
         if score >= 3 and not buy_blocked:
-            final_signal = "BUY"
+            raw_signal = "BUY"
+            terminal_signal = f"{Colors.GREEN}BUY{Colors.RESET}"
         elif score <= -3 and not sell_blocked:
-            final_signal = "SELL"
+            raw_signal = "SELL"
+            terminal_signal = f"{Colors.RED}SELL{Colors.RESET}"
 
-        # Risk Management: SL & TP based on ATR
-        if atr > 0:
-            sl = price - (atr * 1.5) if score > 0 else price + (atr * 1.5)
-            tp = price + (atr * 2.25) if score > 0 else price - (atr * 2.25)
-        else:
-            sl = price * 0.98  # Fallback: 2% stop loss
-            tp = price * 1.03  # Fallback: 3% take profit
+        sl = price - (atr * 1.5) if score > 0 else price + (atr * 1.5)
+        tp = price + (atr * 2.25) if score > 0 else price - (atr * 2.25)
 
-        return {
-            "pair": pair_name,
-            "price": price,
-            "signal": final_signal,
-            "score": score,
-            "rsi": rsi,
-            "sl": sl,
-            "tp": tp,
-            "dp": dp,
-            "reasons": reasons,
-            "history": df
-        }
+        # Terminal Printout
+        print(f"\n{'='*60}")
+        print(f"{Colors.CYAN}{pair_name}{Colors.RESET}")
+        print(f"{'='*60}")
+        print(f"  Data through {datetime.now().strftime('%Y-%m-%d %H:%M')} | {len(df)} bars loaded")
+        print(f"  Price {price:.{dp}f} | RSI {rsi:.1f} | 20-SMA {sma20:.{dp}f} | 50-SMA {sma50:.{dp}f}")
+        print(f"  MACD {macd:.5f} vs signal {signal:.5f} | ATR(14) {atr:.5f}")
+        print(f"\n  SIGNAL: {terminal_signal}  (score {score:+d} of a possible +/-6)")
+        
+        for r in reasons:
+            print(f"    - {r}")
+            
+        if raw_signal != "NEUTRAL":
+            print(f"\n  {Colors.CYAN}TRADE IDEA:{Colors.RESET}")
+            print(f"  Stop Loss: {sl:.{dp}f}  |  Take Profit: {tp:.{dp}f} (Risk/Reward 1:1.5)")
+    
     except Exception as e:
-        st.error(f"Error fetching {pair_name}: {e}")
-        return None
+        print(f"{Colors.RED}Error analyzing {pair_name}: {e}{Colors.RESET}")
 
-# ==================== UI DASHBOARD ====================
-st.title("📈 FX Signal Scanner")
-st.caption(f"Last update: {datetime.now().strftime('%Y-%m-%d %H:%M')}")
-
-if st.button("🔄 Scan Markets Now", use_container_width=True):
-    st.rerun()
-
-results = []
-with st.spinner("Analyzing Forex pairs..."):
+def main():
+    """Main function to scan all forex pairs"""
+    print(f"\n{Colors.CYAN}🔍 FX SIGNAL SCANNER - {datetime.now().strftime('%Y-%m-%d %H:%M')}{Colors.RESET}")
+    print(f"{Colors.CYAN}Analyzing 7 major forex pairs...{Colors.RESET}")
+    
     for ticker, pair_name in PAIRS.items():
-        data = evaluate_signals(ticker, pair_name)
-        if data:
-            results.append(data)
+        analyze_pair(ticker, pair_name)
+    
+    print(f"\n{Colors.YELLOW}⚠️  Signals are analysis, not advice. Test on a demo account first.{Colors.RESET}\n")
 
-# Display Results
-if not results:
-    st.warning("No data available. Please try again.")
-else:
-    for res in results:
-        badge_color = "gray"
-        if res["signal"] == "BUY":
-            badge_color = "green"
-        elif res["signal"] == "SELL":
-            badge_color = "red"
-
-        with st.container(border=True):
-            col1, col2 = st.columns([2, 1])
-            with col1:
-                st.subheader(res["pair"])
-                st.write(f"**Price:** `{res['price']:.{res['dp']}f}` | **RSI:** `{res['rsi']:.1f}`")
-            with col2:
-                st.markdown(f"### :{badge_color}[{res['signal']}]")
-                st.caption(f"Score: {res['score']:+d}/6")
-
-            if res["signal"] in ["BUY", "SELL"]:
-                col_sl, col_tp = st.columns(2)
-                with col_sl:
-                    st.success(f"**SL:** `{res['sl']:.{res['dp']}f}`")
-                with col_tp:
-                    st.success(f"**TP:** `{res['tp']:.{res['dp']}f}`")
-                    
-                if st.button(f"📲 Alert ({res['pair']})", key=res['pair'], use_container_width=True):
-                    msg = (
-                        f"🔔 *FX SIGNAL: {res['pair']}*\n\n"
-                        f"• *Action:* {res['signal']}\n"
-                        f"• *Price:* `{res['price']:.{res['dp']}f}`\n"
-                        f"• *SL:* `{res['sl']:.{res['dp']}f}`\n"
-                        f"• *TP:* `{res['tp']:.{res['dp']}f}`\n"
-                        f"• *Score:* {res['score']:+d}/6\n"
-                        f"• *RSI:* {res['rsi']:.1f}"
-                    )
-                    send_telegram_alert(msg)
-                    st.toast("📤 Telegram alert sent!")
-
-            with st.expander("📊 Strategy Breakdown"):
-                for r in res["reasons"]:
-                    st.write(r)
+if __name__ == "__main__":
+    main()
